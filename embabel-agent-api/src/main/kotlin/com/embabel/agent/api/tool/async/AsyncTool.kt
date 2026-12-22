@@ -49,16 +49,19 @@ import java.util.concurrent.TimeoutException
  * 5. The application continues the conversation in a separate LLM call with the respond API,
  *    passing [AsyncToolCompletion.toUserMessage]; the call id links that message to step 2.
  *
- * Repeated calls do not run a side-effecting tool twice:
- * - With [onePendingPerTool] (the default), any call while a call of this tool is pending joins it,
- *   even with reworded arguments, and gets the same call id. Real models asked "is it ready?"
- *   tend to call again with different wording.
- * - Otherwise only a call with the same input (compared as JSON, so key order and spacing don't
- *   matter) joins the running call.
+ * Repeated calls do not run a side-effecting tool twice. These guards are kept per agent process
+ * (the process current when the tool is called), so one instance can be shared by many users or
+ * conversations: a call never joins, and a failure never blocks, a call from another process.
+ * Calls made outside any agent process share one scope.
+ * - With [onePendingPerTool] (the default), any call in the same process while a call of this tool
+ *   is pending there joins it, even with reworded arguments, and gets the same call id. Real models
+ *   asked "is it ready?" tend to call again with different wording.
+ * - Otherwise only a call in the same process with the same input (compared as JSON, so key order
+ *   and spacing don't matter) joins the running call.
  * - After a timeout or cancel the delegate is interrupted. Stopping is cooperative: until the
  *   delegate really ends, a repeat is refused with an error instead of starting a second run.
- * - With [failureCooldown], a call within that time after a failed run is refused with an error
- *   telling the model not to retry, so a model does not loop on a failing tool.
+ * - With [failureCooldown], a call within that time after a failed run in the same process is
+ *   refused with an error telling the model not to retry, so a model does not loop on a failing tool.
  *
  * Artifacts: to sink a [Tool.Result.WithArtifact] (blackboard, assets), put the sinking decorator
  * inside this one, `AsyncTool(ArtifactSinkingTool(slow, ...), ...)`, so it runs when the real result
@@ -75,8 +78,8 @@ import java.util.concurrent.TimeoutException
  * @param listener called with the result when the delegate finishes, times out or is cancelled
  * @param timeout bound on the background run, [DEFAULT_TIMEOUT] by default; null for none.
  *   When it passes the delegate is interrupted and the completion is an error
- * @param onePendingPerTool when true, a call while any call of this tool is pending joins it
- * @param failureCooldown when set, calls within this time after a failed run are refused
+ * @param onePendingPerTool when true, a call while any call of this tool is pending in the same agent process joins it
+ * @param failureCooldown when set, calls in the same agent process within this time after a failed run there are refused
  * @param callIdGenerator creates call ids; random UUIDs by default
  */
 class AsyncTool @JvmOverloads constructor(
@@ -143,11 +146,13 @@ class AsyncTool @JvmOverloads constructor(
     /** Calls whose completion has not been delivered yet, keyed by call id. */
     private val runningById = ConcurrentHashMap<String, Running>()
 
-    @Volatile
-    private var lastFailure: Failure? = null
+    /** Last failed run per agent process scope, for [failureCooldown]. */
+    private val lastFailureByScope = ConcurrentHashMap<String, Failure>()
 
     override fun call(input: String, context: ToolCallContext): Tool.Result {
-        recentFailure()?.let { failure ->
+        val agentProcess = AgentProcess.get()
+        val scope = scopeOf(agentProcess)
+        recentFailure(scope)?.let { failure ->
             logger.info("Tool '{}' failed {} ago (callId {}); refusing to run it again", definition.name,
                 Duration.between(failure.at, Instant.now()), failure.callId)
             return Tool.Result.error(
@@ -156,9 +161,9 @@ class AsyncTool @JvmOverloads constructor(
             )
         }
         var started: Running? = null
-        val slot = if (onePendingPerTool) ONE_SLOT else canonicalKey(input)
+        val slot = scope + SCOPE_SEPARATOR + if (onePendingPerTool) ONE_SLOT else canonicalKey(input)
         val running = runningBySlot.computeIfAbsent(slot) {
-            Running(callIdGenerator(), input, context, AgentProcess.get()).also {
+            Running(callIdGenerator(), input, context, agentProcess).also {
                 runningById[it.callId] = it
                 started = it
             }
@@ -250,8 +255,11 @@ class AsyncTool @JvmOverloads constructor(
             context = running.context,
             agentProcess = running.agentProcess,
         )
-        if (result is Tool.Result.Error && result.cause !is CancellationException) {
-            lastFailure = Failure(Instant.now(), running.callId, result.message)
+        if (failureCooldown != null && result is Tool.Result.Error && result.cause !is CancellationException) {
+            val now = Instant.now()
+            // Drop expired entries so processes that never call again do not pile up
+            lastFailureByScope.values.removeIf { Duration.between(it.at, now) >= failureCooldown }
+            lastFailureByScope[scopeOf(running.agentProcess)] = Failure(now, running.callId, result.message)
         }
         runningById.remove(running.callId, running)
         val notify = {
@@ -273,11 +281,14 @@ class AsyncTool @JvmOverloads constructor(
         }
     }
 
-    private fun recentFailure(): Failure? {
+    private fun recentFailure(scope: String): Failure? {
         val cooldown = failureCooldown ?: return null
-        val failure = lastFailure ?: return null
+        val failure = lastFailureByScope[scope] ?: return null
         return failure.takeIf { Duration.between(it.at, Instant.now()) < cooldown }
     }
+
+    /** Guards are kept per agent process; calls outside any process share [NO_PROCESS_SCOPE]. */
+    private fun scopeOf(agentProcess: AgentProcess?): String = agentProcess?.id ?: NO_PROCESS_SCOPE
 
     /**
      * Same arguments in another key order or spacing give the same key, so they join the running call.
@@ -323,6 +334,10 @@ class AsyncTool @JvmOverloads constructor(
         val DEFAULT_FAILURE_COOLDOWN: Duration = Duration.ofSeconds(30)
 
         private const val ONE_SLOT = "*"
+
+        private const val NO_PROCESS_SCOPE = ""
+
+        private const val SCOPE_SEPARATOR = "\u0000"
 
         private val objectMapper = jacksonObjectMapper()
 

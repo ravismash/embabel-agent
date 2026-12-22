@@ -559,6 +559,79 @@ class AsyncToolTest {
         }
     }
 
+    /** Guards are kept per agent process, so callers sharing one AsyncTool instance never join or block each other. */
+    @Nested
+    inner class PerAgentProcess {
+
+        private fun process(id: String) = mockk<AgentProcess>(relaxed = true).also { every { it.id } returns id }
+
+        private val alice = process("alice")
+        private val bob = process("bob")
+
+        private val failing = Tool.of("render_image", "Renders") { _ ->
+            runs.incrementAndGet()
+            throw IllegalStateException("GPU on fire")
+        }
+
+        @Test
+        fun `two processes with the same input get two runs`() {
+            val tool = asyncTool()
+            val a = alice.withCurrent { callId(tool.call("""{"prompt":"cat"}""")) }
+            val b = bob.withCurrent { callId(tool.call("""{"prompt":"cat"}""")) }
+            assertNotEquals(a, b, "bob must not join alice's call")
+            release.countDown()
+            assertSame(alice, await(tool, a).agentProcess)
+            assertSame(bob, await(tool, b).agentProcess)
+            assertEquals(2, runs.get())
+        }
+
+        @Test
+        fun `with one pending per tool, two processes with different inputs both run`() {
+            val tool = asyncTool(onePendingPerTool = true)
+            val a = alice.withCurrent { callId(tool.call("""{"prompt":"cat"}""")) }
+            val b = bob.withCurrent { callId(tool.call("""{"prompt":"dog"}""")) }
+            assertNotEquals(a, b)
+            release.countDown()
+            assertEquals("""{"prompt":"dog"}""", await(tool, b).input)
+            await(tool, a)
+            assertEquals(2, runs.get())
+        }
+
+        @Test
+        fun `with one pending per tool, a reworded call in the same process still joins`() {
+            val tool = asyncTool(onePendingPerTool = true)
+            val first = alice.withCurrent { callId(tool.call("""{"prompt":"cat"}""")) }
+            val again = alice.withCurrent { callId(tool.call("""{"prompt":"a cute cat, quickly please"}""")) }
+            assertEquals(first, again)
+            release.countDown()
+            await(tool, first)
+            assertEquals(1, runs.get())
+        }
+
+        @Test
+        fun `a failure in one process does not block another`() {
+            val tool = asyncTool(delegate = failing, failureCooldown = Duration.ofMinutes(1))
+            await(tool, alice.withCurrent { callId(tool.call("{}")) })
+            assertInstanceOf(Tool.Result.Error::class.java, alice.withCurrent { tool.call("{}") }, "alice is still cooling down")
+            val bobsCall = bob.withCurrent { tool.call("{}") }
+            assertInstanceOf(Tool.Result.Text::class.java, bobsCall, "bob is not blocked by alice's failure")
+            await(tool, callId(bobsCall))
+            assertEquals(2, runs.get())
+        }
+
+        @Test
+        fun `calls without an agent process share one scope`() {
+            val tool = asyncTool(onePendingPerTool = true)
+            val a = callId(tool.call("""{"prompt":"cat"}"""))
+            assertEquals(a, callId(tool.call("""{"prompt":"dog"}""")))
+            val inProcess = alice.withCurrent { callId(tool.call("""{"prompt":"dog"}""")) }
+            assertNotEquals(a, inProcess, "a call in a process does not join a call made outside any process")
+            release.countDown()
+            await(tool, a); await(tool, inProcess)
+            assertEquals(2, runs.get())
+        }
+    }
+
     @Nested
     inner class NoDuplicateRuns {
 
