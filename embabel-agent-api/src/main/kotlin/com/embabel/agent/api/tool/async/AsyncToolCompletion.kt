@@ -15,8 +15,8 @@
  */
 package com.embabel.agent.api.tool.async
 
-import com.embabel.agent.api.tool.Tool
 import com.embabel.agent.api.tool.ToolCallContext
+import com.embabel.agent.api.tool.async.AsyncTool.AsyncToolResult
 import com.embabel.agent.core.AgentProcess
 import com.embabel.chat.UserMessage
 import java.time.Duration
@@ -27,7 +27,8 @@ import java.time.Duration
  * @param callId id the LLM was given when the tool started; links the pending reply to this result
  * @param toolName name of the tool that ran
  * @param input JSON input the LLM passed to the tool
- * @param result what the tool returned, or [Tool.Result.Error] if it threw, timed out or was cancelled
+ * @param result how the run ended: [AsyncToolResult.Success], [AsyncToolResult.Error],
+ *   [AsyncToolResult.Timeout] or [AsyncToolResult.Cancelled]
  * @param runningTime how long the delegate really ran, from start to completion; the tool loop's own
  *   tool events only time the pending reply
  * @param context the [ToolCallContext] the tool was called with
@@ -38,33 +39,38 @@ data class AsyncToolCompletion @JvmOverloads constructor(
     val callId: String,
     val toolName: String,
     val input: String,
-    val result: Tool.Result,
+    val result: AsyncToolResult,
     val runningTime: Duration = Duration.ZERO,
     val context: ToolCallContext = ToolCallContext.EMPTY,
     val agentProcess: AgentProcess? = null,
 ) {
 
-    val isError: Boolean get() = result is Tool.Result.Error
+    val isError: Boolean get() = result !is AsyncToolResult.Success
 
-    /** The artifact of a [Tool.Result.WithArtifact] result, null otherwise. */
-    val artifact: Any? get() = (result as? Tool.Result.WithArtifact)?.artifact
+    /** The artifact of a successful run, null otherwise. */
+    val artifact: Any? get() = (result as? AsyncToolResult.Success)?.artifact
+
+    /** Why the run did not succeed, null if it did. */
+    val errorMessage: String?
+        get() = when (result) {
+            is AsyncToolResult.Success -> null
+            is AsyncToolResult.Error -> result.message
+            is AsyncToolResult.Timeout -> "Tool '$toolName' timed out after ${result.after.toMillis()}ms and was stopped"
+            AsyncToolResult.Cancelled -> "Tool '$toolName' was cancelled"
+        }
 
     /** Text of the result, as the LLM would have seen it from a normal tool call. */
     val content: String
-        get() = when (result) {
-            is Tool.Result.Text -> result.content
-            is Tool.Result.WithArtifact -> result.content
-            is Tool.Result.Error -> "Error: ${result.message}"
-        }
+        get() = (result as? AsyncToolResult.Success)?.content ?: "Error: $errorMessage"
 
     /**
      * Message that hands the result to the LLM in a follow-up call, for example
      * `promptRunner.respond(history + completion.toUserMessage())`.
      */
     fun toUserMessage(): UserMessage =
-        if (result is Tool.Result.Error) {
+        if (isError) {
             UserMessage(
-                "Tool '$toolName' FAILED for callId $callId: ${result.message}. " +
+                "Tool '$toolName' FAILED for callId $callId: $errorMessage. " +
                     "It is not running and was not retried. " +
                     "Tell the user it failed; do not call it again for this request.",
             )

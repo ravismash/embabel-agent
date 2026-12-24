@@ -20,6 +20,7 @@ import com.embabel.agent.api.tool.Tool
 import com.embabel.agent.api.tool.ArtifactSinkingTool
 import com.embabel.agent.api.tool.BlackboardSink
 import com.embabel.agent.api.tool.ToolCallContext
+import com.embabel.agent.api.tool.async.AsyncTool.AsyncToolResult
 import com.embabel.agent.core.AgentProcess
 import com.embabel.agent.core.AgentProcess.Companion.withCurrent
 import com.embabel.agent.core.Blackboard
@@ -194,7 +195,7 @@ class AsyncToolTest {
             assertEquals("r1", completion.callId)
             assertEquals("render_image", completion.toolName)
             assertEquals("""{"prompt":"cat"}""", completion.input)
-            assertEquals(Tool.Result.text("""rendered {"prompt":"cat"}"""), completion.result)
+            assertEquals(AsyncToolResult.Success("""rendered {"prompt":"cat"}"""), completion.result)
             assertEquals(0, tool.runningCount())
             assertNull(tool.running(id))
         }
@@ -214,6 +215,8 @@ class AsyncToolTest {
             val tool = asyncTool(delegate = failing)
             val completion = await(tool, callId(tool.call("{}")))
             assertTrue(completion.isError)
+            val error = assertInstanceOf(AsyncToolResult.Error::class.java, completion.result)
+            assertInstanceOf(IllegalStateException::class.java, error.cause)
             assertTrue(completion.content.contains("GPU on fire"), completion.content)
             assertEquals(listOf(completion), completions)
         }
@@ -223,7 +226,7 @@ class AsyncToolTest {
             val tool = asyncTool(delegate = Tool.of("render_image", "Renders") { Tool.Result.error("bad prompt") })
             val id = callId(tool.call("{}"))
             val completion = await(tool, id)
-            assertEquals(Tool.Result.error("bad prompt"), completion.result)
+            assertEquals(AsyncToolResult.Error("bad prompt"), completion.result)
             assertEquals("Error: bad prompt", completion.content)
         }
 
@@ -233,7 +236,8 @@ class AsyncToolTest {
             val id = callId(tool.call("{}"))
             val completion = await(tool, id)
             assertEquals("done", completion.content)
-            assertInstanceOf(Tool.Result.WithArtifact::class.java, completion.result)
+            val success = assertInstanceOf(AsyncToolResult.Success::class.java, completion.result)
+            assertTrue((success.artifact as ByteArray).contentEquals(byteArrayOf(1)))
             assertTrue((completion.artifact as ByteArray).contentEquals(byteArrayOf(1)))
         }
 
@@ -252,6 +256,7 @@ class AsyncToolTest {
             }
             val tool = asyncTool(delegate = stuck, timeout = Duration.ofMillis(200))
             val completion = await(tool, callId(tool.call("{}")))
+            assertEquals(AsyncToolResult.Timeout(Duration.ofMillis(200)), completion.result)
             assertTrue(completion.content.contains("timed out after 200ms and was stopped"), completion.content)
             assertTrue(interrupted.get(5, TimeUnit.SECONDS), "delegate was interrupted")
             waitUntil { tool.runningCount() == 0 }
@@ -436,6 +441,7 @@ class AsyncToolTest {
             assertTrue(tool.cancel(id))
             val completion = await(tool, id)
             assertTrue(completion.isError)
+            assertEquals(AsyncToolResult.Cancelled, completion.result)
             assertTrue(completion.content.contains("was cancelled"), completion.content)
             waitUntil { interrupted.get() }
             waitUntil { tool.runningCount() == 0 }

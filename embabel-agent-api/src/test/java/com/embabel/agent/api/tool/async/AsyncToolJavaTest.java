@@ -45,6 +45,7 @@ class AsyncToolJavaTest {
             assertTrue(((Tool.Result.Text) pending).getContent().contains("\"status\":\"pending\""));
             AsyncToolCompletion completion = done.get(5, TimeUnit.SECONDS);
             assertEquals("rendered", completion.getContent());
+            assertEquals(new AsyncTool.AsyncToolResult.Success("rendered"), completion.getResult());
             assertTrue(completion.toUserMessage().getContent().contains(completion.getCallId()));
         } finally {
             executor.shutdownNow();
