@@ -54,7 +54,7 @@ data class AsyncToolCompletion @JvmOverloads constructor(
         get() = when (result) {
             is Tool.Result.Text -> result.content
             is Tool.Result.WithArtifact -> result.content
-            is Tool.Result.Error -> "ERROR: ${result.message}"
+            is Tool.Result.Error -> "Error: ${result.message}"
         }
 
     /**

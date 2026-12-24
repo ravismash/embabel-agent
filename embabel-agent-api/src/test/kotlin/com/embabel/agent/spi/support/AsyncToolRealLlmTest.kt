@@ -47,6 +47,7 @@ import com.embabel.common.ai.model.LlmOptions
 import com.embabel.common.ai.model.ModelProvider
 import io.mockk.every
 import io.mockk.mockk
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.Test
 import tools.jackson.databind.node.ObjectNode
@@ -79,6 +80,14 @@ class AsyncToolRealLlmTest {
     private val rounds = (System.getenv("ASYNC_TOOL_LLM_ROUNDS") ?: "5").toInt()
 
     private val objectMapper = jacksonObjectMapper()
+
+    /** Runs the tool loop's parallel work for every LLM call of a test; shut down after it. */
+    private val loopExecutor = Executors.newCachedThreadPool()
+
+    @AfterEach
+    fun shutDownLoopExecutor() {
+        loopExecutor.shutdownNow()
+    }
     private val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()
     private val url = "https://img.example/cat-42.png"
 
@@ -383,7 +392,7 @@ class AsyncToolRealLlmTest {
             messageSender = sender,
             outputConverter = null,
             toolLoopFactory = ToolLoopFactory.create(
-                ToolLoopConfiguration(), ExecutorAsyncer(Executors.newCachedThreadPool()), AutoCorrectionPolicy(),
+                ToolLoopConfiguration(), ExecutorAsyncer(loopExecutor), AutoCorrectionPolicy(),
             ),
         )
     }

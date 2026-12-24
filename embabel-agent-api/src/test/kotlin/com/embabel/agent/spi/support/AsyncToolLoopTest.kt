@@ -304,7 +304,7 @@ class AsyncToolLoopTest {
                 ToolLoopConfiguration(
                     type = if (parallel) ToolLoopConfiguration.ToolLoopType.PARALLEL else ToolLoopConfiguration.ToolLoopType.DEFAULT,
                 ),
-                ExecutorAsyncer(Executors.newCachedThreadPool()),
+                asyncer,
                 AutoCorrectionPolicy(),
             ),
         )

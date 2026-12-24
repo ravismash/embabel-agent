@@ -19,11 +19,12 @@ import com.embabel.agent.api.common.Asyncer
 import com.embabel.agent.api.tool.DelegatingTool
 import com.embabel.agent.api.tool.Tool
 import com.embabel.agent.api.tool.ToolCallContext
+import com.embabel.agent.api.tool.hitl.ToolArgumentsCanonicalizer
 import com.embabel.agent.core.AgentProcess
-import com.embabel.agent.spi.support.AgentProcessAccessor
+import com.embabel.agent.core.AgentProcess.Companion.withCurrent
+import com.embabel.common.ai.model.ModelSelectionContext
+import com.embabel.common.ai.model.ModelSelectionContextHolder
 import org.slf4j.LoggerFactory
-import tools.jackson.databind.SerializationFeature
-import tools.jackson.databind.json.JsonMapper
 import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.time.Duration
 import java.time.Instant
@@ -45,7 +46,9 @@ import java.util.concurrent.TimeoutException
  * 3. The tool loop finishes without waiting, so the tool's run time does not count
  *    against the LLM timeout and cannot cause a retry.
  * 4. When the delegate finishes, [timeout] passes or [cancel] is called, [listener] gets an
- *    [AsyncToolCompletion]. The listener runs on the [Asyncer], with the agent process that made the call.
+ *    [AsyncToolCompletion]. The listener runs on the [Asyncer], with the agent process and the
+ *    model selection context of the call. It does not run inside the tool call's observation,
+ *    which ended with the pending reply.
  * 5. The application continues the conversation in a separate LLM call with the respond API,
  *    passing [AsyncToolCompletion.toUserMessage]; the call id links that message to step 2.
  *
@@ -63,6 +66,11 @@ import java.util.concurrent.TimeoutException
  * - With [failureCooldown], a call within that time after a failed run in the same process is
  *   refused with an error telling the model not to retry, so a model does not loop on a failing tool.
  *
+ * Threads: pass the platform's [Asyncer] bean, so the background run follows the configured
+ * threading model (see "Threading Model" in the reference guide); this class creates no executor.
+ * If the asyncer runs tasks on the submitting thread (a shared executor with `CallerRunsPolicy`
+ * under load), the call blocks until the delegate ends, as a plain tool call would.
+ *
  * Artifacts: to sink a [Tool.Result.WithArtifact] (blackboard, assets), put the sinking decorator
  * inside this one, `AsyncTool(ArtifactSinkingTool(slow, ...), ...)`, so it runs when the real result
  * exists; a decorator outside only sees the pending reply. The artifact is also on
@@ -74,7 +82,7 @@ import java.util.concurrent.TimeoutException
  * terminate), which are reported as errors because the calling tool loop has moved on.
  *
  * @param delegate the slow tool
- * @param asyncer runs the delegate and the listener off the tool loop thread
+ * @param asyncer runs the delegate and the listener off the tool loop thread; normally the platform's [Asyncer] bean
  * @param listener called with the result when the delegate finishes, times out or is cancelled
  * @param timeout bound on the background run, [DEFAULT_TIMEOUT] by default; null for none.
  *   When it passes the delegate is interrupted and the completion is an error
@@ -102,28 +110,57 @@ class AsyncTool @JvmOverloads constructor(
         metadata = delegate.definition.metadata,
     )
 
-    override val metadata: Tool.Metadata get() = delegate.metadata
+    /**
+     * The delegate's metadata, but never `returnDirect`: the tool loop must not hand the pending reply
+     * to the user as the answer. The real result arrives later through the listener.
+     */
+    override val metadata: Tool.Metadata =
+        Tool.Metadata.create(returnDirect = false, providerMetadata = delegate.metadata.providerMetadata)
 
     private class Running(
         val callId: String,
         val input: String,
         val context: ToolCallContext,
         val agentProcess: AgentProcess?,
+        val modelSelectionContext: ModelSelectionContext,
         val completion: CompletableFuture<AsyncToolCompletion> = CompletableFuture(),
         /** First of the delegate's result, the timeout and a cancel. */
         val outcome: CompletableFuture<Tool.Result> = CompletableFuture(),
     ) {
         val startedAt: Instant = Instant.now()
 
-        /** Set when the wait ended (timeout or cancel) before the delegate did. */
+        /** Set when the wait ended (timeout or cancel) before the delegate did; never reset. */
         @Volatile
         var stopped: Boolean = false
+            private set
 
         /** Thread running the delegate, set only while the delegate runs; guarded by `this`. */
         private var worker: Thread? = null
 
+        /** True once the delegate's end, the timeout or a cancel has claimed [outcome]; guarded by `this`. */
+        private var finished = false
+
+        /**
+         * Claims the outcome for the delegate's own end ([stop] false) or for a timeout or cancel
+         * ([stop] true). Only the first claim wins; only the winner completes [outcome].
+         * A winning stop marks the call stopped and interrupts the delegate if it is running.
+         */
+        fun claim(stop: Boolean): Boolean = synchronized(this) {
+            if (finished) return false
+            finished = true
+            if (stop) {
+                stopped = true
+                worker?.interrupt()
+            }
+            true
+        }
+
         fun <T> runOnWorker(block: () -> T): T {
-            synchronized(this) { worker = Thread.currentThread() }
+            synchronized(this) {
+                // Stopped while queued on the asyncer: the error was already delivered, so do not run
+                if (finished) throw CancellationException("stopped before it started")
+                worker = Thread.currentThread()
+            }
             try {
                 return block()
             } finally {
@@ -131,10 +168,6 @@ class AsyncTool @JvmOverloads constructor(
                 // An interrupt that arrived as the delegate returned must not leak to the pooled thread's next task
                 Thread.interrupted()
             }
-        }
-
-        fun interrupt() {
-            synchronized(this) { worker?.interrupt() }
         }
     }
 
@@ -163,7 +196,7 @@ class AsyncTool @JvmOverloads constructor(
         var started: Running? = null
         val slot = scope + SCOPE_SEPARATOR + if (onePendingPerTool) ONE_SLOT else canonicalKey(input)
         val running = runningBySlot.computeIfAbsent(slot) {
-            Running(callIdGenerator(), input, context, agentProcess).also {
+            Running(callIdGenerator(), input, context, agentProcess, ModelSelectionContextHolder.get()).also {
                 runningById[it.callId] = it
                 started = it
             }
@@ -217,10 +250,14 @@ class AsyncTool @JvmOverloads constructor(
             .whenComplete { result, error ->
                 // The tool really ended: a call after this point starts a new run
                 runningBySlot.remove(slot, running)
-                running.outcome.complete(result ?: errorResult(error))
+                if (running.claim(stop = false)) running.outcome.complete(result ?: errorResult(error))
             }
+        // Only after the asyncer accepted the task, so a refused start never times out later
         if (timeout != null) {
-            CompletableFuture.delayedExecutor(timeout.toMillis(), TimeUnit.MILLISECONDS).execute {
+            // completeOnTimeout drops its timer task once the future completes, so a call that ends
+            // early does not stay referenced by the timer for the rest of the timeout
+            val timer = CompletableFuture<Unit>().completeOnTimeout(Unit, timeout.toMillis(), TimeUnit.MILLISECONDS)
+            timer.thenRun {
                 stop(
                     running,
                     Tool.Result.error(
@@ -229,22 +266,22 @@ class AsyncTool @JvmOverloads constructor(
                     ),
                 )
             }
+            running.outcome.whenComplete { _, _ -> timer.cancel(false) }
         }
     }
 
     /** Ends the wait with [result] if the delegate has not ended, and interrupts the delegate. */
     private fun stop(running: Running, result: Tool.Result): Boolean {
-        if (running.outcome.isDone) return false
-        running.stopped = true
-        if (!running.outcome.complete(result)) {
-            running.stopped = false
-            return false
-        }
-        running.interrupt()
+        if (!running.claim(stop = true)) return false
+        running.outcome.complete(result)
         return true
     }
 
-    /** Hands the completion to the listener on the asyncer, never on the timer thread. */
+    /**
+     * Hands the completion to the listener on the asyncer, never on the timer thread. The listener gets
+     * the call's agent process and model selection context explicitly, because after a timeout this
+     * runs on the timer thread, which carries neither.
+     */
     private fun deliver(running: Running, result: Tool.Result) {
         val completion = AsyncToolCompletion(
             callId = running.callId,
@@ -261,15 +298,18 @@ class AsyncTool @JvmOverloads constructor(
             lastFailureByScope.values.removeIf { Duration.between(it.at, now) >= failureCooldown }
             lastFailureByScope[scopeOf(running.agentProcess)] = Failure(now, running.callId, result.message)
         }
-        runningById.remove(running.callId, running)
         val notify = {
-            AgentProcessAccessor.with(running.agentProcess) {
-                try {
-                    listener.onComplete(completion)
-                } catch (e: Exception) {
-                    logger.warn("Listener failed for tool '{}' callId {}", definition.name, running.callId, e)
-                } finally {
-                    running.completion.complete(completion)
+            ModelSelectionContextHolder.with(running.modelSelectionContext) {
+                withProcess(running.agentProcess) {
+                    try {
+                        listener.onComplete(completion)
+                    } catch (e: Exception) {
+                        logger.warn("Listener failed for tool '{}' callId {}", definition.name, running.callId, e)
+                    } finally {
+                        // Removed before the future completes, so once it is done running(callId) is null
+                        runningById.remove(running.callId, running)
+                        running.completion.complete(completion)
+                    }
                 }
             }
         }
@@ -287,16 +327,17 @@ class AsyncTool @JvmOverloads constructor(
         return failure.takeIf { Duration.between(it.at, Instant.now()) < cooldown }
     }
 
+    private fun <T> withProcess(agentProcess: AgentProcess?, block: () -> T): T =
+        agentProcess?.withCurrent(block) ?: block()
+
     /** Guards are kept per agent process; calls outside any process share [NO_PROCESS_SCOPE]. */
     private fun scopeOf(agentProcess: AgentProcess?): String = agentProcess?.id ?: NO_PROCESS_SCOPE
 
     /**
-     * Same arguments in another key order or spacing give the same key, so they join the running call.
-     * Input that is not JSON is used as it is.
+     * Same arguments in another key order, spacing, explicit nulls or `1` vs `1.0` give the same key,
+     * so they join the running call. Input that is not JSON is trimmed.
      */
-    private fun canonicalKey(input: String): String =
-        runCatching { canonicalMapper.writeValueAsString(canonicalMapper.readValue(input, Any::class.java)) }
-            .getOrDefault(input)
+    private fun canonicalKey(input: String): String = ToolArgumentsCanonicalizer.canonicalize(input)
 
     private fun errorResult(error: Throwable): Tool.Result {
         val cause = if (error is CompletionException && error.cause != null) error.cause!! else error
@@ -312,8 +353,9 @@ class AsyncTool @JvmOverloads constructor(
         val reply = objectMapper.createObjectNode()
         reply.put("status", "pending")
         reply.put("tool", definition.name)
+        // readTree gives a missing node, not an error, for blank input
         val parsedInput = runCatching { objectMapper.readTree(input) }.getOrNull()
-        if (parsedInput != null) reply.set("input", parsedInput) else reply.put("input", input)
+        if (parsedInput != null && !parsedInput.isMissingNode) reply.set("input", parsedInput) else reply.put("input", input)
         reply.put("callId", callId)
         reply.put(
             "message",
@@ -340,9 +382,5 @@ class AsyncTool @JvmOverloads constructor(
         private const val SCOPE_SEPARATOR = "\u0000"
 
         private val objectMapper = jacksonObjectMapper()
-
-        private val canonicalMapper = JsonMapper.builder()
-            .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
-            .build()
     }
 }

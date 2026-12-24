@@ -24,6 +24,9 @@ import com.embabel.agent.core.AgentProcess
 import com.embabel.agent.core.AgentProcess.Companion.withCurrent
 import com.embabel.agent.core.Blackboard
 import com.embabel.agent.spi.support.ExecutorAsyncer
+import com.embabel.common.ai.model.ModelSelectionContext
+import com.embabel.common.ai.model.ModelSelectionContextHolder
+import com.embabel.common.ai.model.ProviderCredential
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -145,6 +148,24 @@ class AsyncToolTest {
         }
 
         @Test
+        fun `blank input still gives a valid pending reply`() {
+            val json = objectMapper.readTree((asyncTool().call("") as Tool.Result.Text).content)
+            assertEquals("", json["input"].asString())
+        }
+
+        @Test
+        fun `never returns the pending reply directly but keeps provider metadata`() {
+            val direct = Tool.of(
+                "render_image",
+                "Renders an image",
+                Tool.Metadata.create(returnDirect = true, providerMetadata = mapOf("k" to "v")),
+            ) { _ -> Tool.Result.text("done") }
+            val metadata = asyncTool(delegate = direct).metadata
+            assertFalse(metadata.returnDirect)
+            assertEquals(mapOf("k" to "v"), metadata.providerMetadata)
+        }
+
+        @Test
         fun `default timeout bounds the background run`() {
             assertEquals(Duration.ofMinutes(5), AsyncTool.DEFAULT_TIMEOUT)
         }
@@ -203,7 +224,7 @@ class AsyncToolTest {
             val id = callId(tool.call("{}"))
             val completion = await(tool, id)
             assertEquals(Tool.Result.error("bad prompt"), completion.result)
-            assertEquals("ERROR: bad prompt", completion.content)
+            assertEquals("Error: bad prompt", completion.content)
         }
 
         @Test
@@ -220,6 +241,7 @@ class AsyncToolTest {
         fun `timeout stops a tool that honours interrupts`() {
             val interrupted = CompletableFuture<Boolean>()
             val stuck = Tool.of("render_image", "Renders") { _ ->
+                runs.incrementAndGet()
                 try {
                     Thread.sleep(30_000)
                     interrupted.complete(false)
@@ -286,16 +308,20 @@ class AsyncToolTest {
         }
 
         @Test
-        fun `listener runs with the calling agent process, off the timer thread`() {
-            val process = io.mockk.mockk<com.embabel.agent.core.AgentProcess>(relaxed = true)
-            val seen = CompletableFuture<Pair<Boolean, String>>()
+        fun `listener runs with the calling agent process and model selection context, off the timer thread`() {
+            val process = mockk<AgentProcess>(relaxed = true)
+            val userContext = ModelSelectionContext("alice", ProviderCredential("openai", "key"))
+            val seen = CompletableFuture<Triple<Boolean, ModelSelectionContext, String>>()
             val tool = asyncTool(
                 timeout = Duration.ofMillis(100),
-                listener = { seen.complete((com.embabel.agent.core.AgentProcess.get() === process) to Thread.currentThread().name) },
+                listener = {
+                    seen.complete(Triple(AgentProcess.get() === process, ModelSelectionContextHolder.get(), Thread.currentThread().name))
+                },
             )
-            com.embabel.agent.spi.support.AgentProcessAccessor.with(process) { tool.call("{}") }
-            val (sawProcess, thread) = seen.get(5, TimeUnit.SECONDS)
+            ModelSelectionContextHolder.with(userContext) { process.withCurrent { tool.call("{}") } }
+            val (sawProcess, sawContext, thread) = seen.get(5, TimeUnit.SECONDS)
             assertTrue(sawProcess, "listener should see the agent process of the call")
+            assertEquals(userContext, sawContext, "listener should see the model selection context of the call")
             // The asyncer's pool (Executors.newCachedThreadPool), not a timer or common-pool thread
             assertTrue(thread.startsWith("pool-"), thread)
         }
@@ -396,6 +422,7 @@ class AsyncToolTest {
         fun `cancel stops the tool and completes with an error`() {
             val interrupted = AtomicBoolean()
             val stuck = Tool.of("render_image", "Renders") { _ ->
+                runs.incrementAndGet()
                 try {
                     Thread.sleep(30_000)
                 } catch (e: InterruptedException) {
@@ -405,7 +432,7 @@ class AsyncToolTest {
             }
             val tool = asyncTool(delegate = stuck)
             val id = callId(tool.call("{}"))
-            Thread.sleep(100)
+            waitUntil { runs.get() == 1 }
             assertTrue(tool.cancel(id))
             val completion = await(tool, id)
             assertTrue(completion.isError)
@@ -413,6 +440,40 @@ class AsyncToolTest {
             waitUntil { interrupted.get() }
             waitUntil { tool.runningCount() == 0 }
             assertEquals(1, completions.size)
+        }
+
+        @Test
+        fun `cancel before the tool started means it never runs`() {
+            val single = Executors.newSingleThreadExecutor()
+            val busy = CountDownLatch(1)
+            try {
+                single.submit { busy.await(10, TimeUnit.SECONDS) }
+                val tool = asyncTool(asyncer = ExecutorAsyncer(single))
+                val id = callId(tool.call("{}"))
+                assertTrue(tool.cancel(id))
+                busy.countDown()
+                assertTrue(await(tool, id).isError)
+                waitUntil { tool.runningCount() == 0 }
+                assertEquals(0, runs.get(), "a call cancelled while queued must not run the tool")
+            } finally {
+                single.shutdownNow()
+            }
+        }
+
+        @Test
+        fun `concurrent stops pick one winner and a stuck run stays refused`() {
+            repeat(20) { i ->
+                val tool = asyncTool(delegate = stubbornTool, onePendingPerTool = true)
+                val id = callId(tool.call("{}"))
+                waitUntil { runs.get() == i + 1 }
+                val start = CountDownLatch(1)
+                val wins = (1..4).map { CompletableFuture.supplyAsync({ start.await(); tool.cancel(id) }, executor) }
+                start.countDown()
+                assertEquals(1, wins.count { it.get(5, TimeUnit.SECONDS) }, "exactly one stop wins")
+                await(tool, id)
+                // The stubborn tool is still running: a repeat must be refused, not told it joined
+                assertInstanceOf(Tool.Result.Error::class.java, tool.call("{}"))
+            }
         }
 
         @Test
@@ -429,7 +490,7 @@ class AsyncToolTest {
         fun `same input after cancel starts a new run once the tool ended`() {
             val tool = asyncTool()
             val first = callId(tool.call("{}"))
-            Thread.sleep(100)
+            waitUntil { runs.get() == 1 }
             assertTrue(tool.cancel(first))
             await(tool, first)
             waitUntil { tool.runningCount() == 0 }
@@ -444,7 +505,7 @@ class AsyncToolTest {
         fun `cancel does not start the failure cooldown`() {
             val tool = asyncTool(failureCooldown = Duration.ofMinutes(1))
             val first = callId(tool.call("{}"))
-            Thread.sleep(100)
+            waitUntil { runs.get() == 1 }
             assertTrue(tool.cancel(first))
             await(tool, first)
             waitUntil { tool.runningCount() == 0 }
@@ -457,7 +518,7 @@ class AsyncToolTest {
             try {
                 val tool = asyncTool(asyncer = ExecutorAsyncer(single))
                 val id = callId(tool.call("{}"))
-                Thread.sleep(100)
+                waitUntil { runs.get() == 1 }
                 assertTrue(tool.cancel(id))
                 await(tool, id)
                 val nextSawInterrupt = single.submit<Boolean> { Thread.currentThread().isInterrupted }
@@ -717,12 +778,14 @@ class AsyncToolTest {
                 override fun <T, R> parallelMap(items: Collection<T>, maxConcurrency: Int, transform: (t: T) -> R) =
                     items.map(transform)
             }
-            val tool = asyncTool(asyncer = refusing)
+            val tool = asyncTool(asyncer = refusing, timeout = Duration.ofMillis(50))
             val result = tool.call("{}")
             assertInstanceOf(Tool.Result.Error::class.java, result)
             assertTrue((result as Tool.Result.Error).message.contains("pool full"))
             assertEquals(0, tool.runningCount())
             assertEquals(0, runs.get())
+            Thread.sleep(200)
+            assertTrue(completions.isEmpty(), "a refused start must not time out later")
         }
     }
 
