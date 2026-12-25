@@ -46,6 +46,7 @@ import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
@@ -771,6 +772,92 @@ class AsyncToolTest {
             } finally {
                 callers.shutdownNow()
             }
+        }
+    }
+
+    @Nested
+    inner class Threads {
+
+        /** A tool blocked in an interruptible sleep; records whether the interrupt reached it. */
+        private fun sleeper(interrupted: AtomicBoolean, onVirtual: AtomicBoolean = AtomicBoolean()) =
+            Tool.of("render_image", "Renders") { _ ->
+                runs.incrementAndGet()
+                onVirtual.set(Thread.currentThread().isVirtual)
+                try {
+                    Thread.sleep(30_000)
+                } catch (e: InterruptedException) {
+                    interrupted.set(true)
+                }
+                Tool.Result.text("late")
+            }
+
+        private fun cancelInterrupts(pool: ExecutorService, virtual: Boolean) {
+            try {
+                val interrupted = AtomicBoolean()
+                val onVirtual = AtomicBoolean()
+                val tool = asyncTool(delegate = sleeper(interrupted, onVirtual), asyncer = ExecutorAsyncer(pool))
+                val id = callId(tool.call("{}"))
+                waitUntil { runs.get() == 1 }
+                assertTrue(tool.cancel(id))
+                assertEquals(AsyncToolResult.Cancelled, await(tool, id).result)
+                waitUntil { interrupted.get() }
+                assertEquals(virtual, onVirtual.get())
+                waitUntil { tool.runningCount() == 0 }
+            } finally {
+                pool.shutdownNow()
+            }
+        }
+
+        @Test
+        fun `cancel interrupts a tool on a platform thread`() =
+            cancelInterrupts(Executors.newCachedThreadPool(), virtual = false)
+
+        @Test
+        fun `cancel interrupts a tool on a virtual thread`() =
+            cancelInterrupts(Executors.newVirtualThreadPerTaskExecutor(), virtual = true)
+
+        @Test
+        fun `timeout also bounds a run the executor puts on the caller's thread`() {
+            // What a saturated executor with CallerRunsPolicy does: run the task on the submitting thread
+            val callerRuns = ExecutorAsyncer { task -> task.run() }
+            val interrupted = AtomicBoolean()
+            val tool = asyncTool(delegate = sleeper(interrupted), asyncer = callerRuns, timeout = Duration.ofMillis(200))
+            val caller = CompletableFuture.supplyAsync({
+                val reply = tool.call("{}")
+                reply to Thread.currentThread().isInterrupted
+            }, executor)
+            val (reply, callerLeftInterrupted) = caller.get(5, TimeUnit.SECONDS)
+            val completion = await(tool, callId(reply))
+            assertEquals(AsyncToolResult.Timeout(Duration.ofMillis(200)), completion.result)
+            assertTrue(interrupted.get(), "the timeout interrupted the run on the caller's thread")
+            assertFalse(callerLeftInterrupted, "the interrupt does not leak to the caller")
+        }
+
+        @Test
+        fun `a call that joins a start the asyncer then refuses gets an error, not a pending reply`() {
+            val submitted = CountDownLatch(1)
+            val refuse = CountDownLatch(1)
+            val refusingLater = object : Asyncer {
+                override fun <T> async(block: () -> T): CompletableFuture<T> {
+                    submitted.countDown()
+                    refuse.await(5, TimeUnit.SECONDS)
+                    throw RejectedExecutionException("pool full")
+                }
+                override fun <T, R> parallelMap(items: Collection<T>, maxConcurrency: Int, transform: (t: T) -> R) =
+                    items.map(transform)
+            }
+            val tool = asyncTool(asyncer = refusingLater, onePendingPerTool = true, timeout = Duration.ofMillis(100))
+            val first = CompletableFuture.supplyAsync({ tool.call("""{"prompt":"cat"}""") }, executor)
+            assertTrue(submitted.await(5, TimeUnit.SECONDS))
+            val joiner = CompletableFuture.supplyAsync({ tool.call("""{"prompt":"cat, please"}""") }, executor)
+            Thread.sleep(100)
+            assertFalse(joiner.isDone, "the joiner waits until the start is accepted or refused")
+            refuse.countDown()
+            assertInstanceOf(Tool.Result.Error::class.java, first.get(5, TimeUnit.SECONDS))
+            assertInstanceOf(Tool.Result.Error::class.java, joiner.get(5, TimeUnit.SECONDS))
+            Thread.sleep(300)
+            assertTrue(completions.isEmpty(), "nothing was started, so nothing completes or times out")
+            assertEquals(0, tool.runningCount())
         }
     }
 

@@ -68,7 +68,8 @@ import javax.annotation.concurrent.ThreadSafe
  * Threads: pass the platform's [Asyncer] bean, so the background run follows the configured
  * threading model (see "Threading Model" in the reference guide); this class creates no executor.
  * If the asyncer runs tasks on the submitting thread (a shared executor with `CallerRunsPolicy`
- * under load), the call blocks until the delegate ends, as a plain tool call would.
+ * under load), the call blocks until the delegate ends, as a plain tool call would; the timeout
+ * still applies, because its timer starts before the task is submitted.
  *
  * Artifacts: to sink a [Tool.Result.WithArtifact] (blackboard, assets), put the sinking decorator
  * inside this one, `AsyncTool(ArtifactSinkingTool(slow, ...), ...)`, so it runs when the real result
@@ -127,6 +128,8 @@ class AsyncTool @JvmOverloads constructor(
         val completion: CompletableFuture<AsyncToolCompletion> = CompletableFuture(),
         /** First of the delegate's result, the timeout and a cancel. */
         val outcome: CompletableFuture<AsyncToolResult> = CompletableFuture(),
+        /** Completes true once the asyncer accepted the task, false if it refused it. */
+        val scheduled: CompletableFuture<Boolean> = CompletableFuture(),
     ) {
         val startedAt: Instant = Instant.now()
 
@@ -159,11 +162,51 @@ class AsyncTool @JvmOverloads constructor(
             true
         }
 
-        fun <T> runOnWorker(block: () -> T): T {
-            synchronized(this) {
+        /** True once the delegate started on a worker (or on the caller's thread). */
+        @GuardedBy("this")
+        private var started = false
+
+        /** True once the asyncer accepted the task. */
+        @GuardedBy("this")
+        private var accepted = false
+
+        /** The timeout passed before the task was accepted or started; it applies once one of them happens. */
+        @GuardedBy("this")
+        private var timeoutDue = false
+
+        /** The asyncer refused the task: claim the outcome so a pending timeout does nothing. */
+        fun abandon() = synchronized(this) { finished = true }
+
+        /**
+         * The timer fired. True if the run should stop now. Before the task was accepted or started,
+         * the timeout is only noted: a start the asyncer then refuses must not report a timeout.
+         */
+        fun timeoutFired(): Boolean = synchronized(this) {
+            if (started || accepted) return true
+            timeoutDue = true
+            false
+        }
+
+        /** The asyncer accepted the task. True if a noted timeout should stop it now. */
+        fun markAccepted(): Boolean = synchronized(this) {
+            accepted = true
+            timeoutDue && !started
+        }
+
+        /** Runs [block] as the delegate; [onDueTimeout] stops the call if the timeout passed before it started. */
+        fun <T> runOnWorker(onDueTimeout: () -> Unit, block: () -> T): T {
+            val due = synchronized(this) {
                 // Stopped while queued on the asyncer: the error was already delivered, so do not run
                 if (finished) throw CancellationException("stopped before it started")
-                worker = Thread.currentThread()
+                if (!timeoutDue) {
+                    worker = Thread.currentThread()
+                    started = true
+                }
+                timeoutDue
+            }
+            if (due) {
+                onDueTimeout()
+                throw CancellationException("timed out before it started")
             }
             try {
                 return block()
@@ -232,6 +275,12 @@ class AsyncTool @JvmOverloads constructor(
             }
         }
         if (running !== started) {
+            // Do not promise a result for a call whose start the asyncer is about to refuse.
+            // With a normal executor this returns at once; if the executor runs tasks on the
+            // caller's thread, the joiner waits for that run, as a plain tool call would.
+            if (!running.scheduled.join()) {
+                return Tool.Result.error("Could not start tool '${definition.name}': the earlier call was refused")
+            }
             if (running.stopped) {
                 logger.warn("Tool '{}' was stopped but has not ended yet, callId {}", definition.name, running.callId)
                 return Tool.Result.error(
@@ -246,6 +295,8 @@ class AsyncTool @JvmOverloads constructor(
             start(slot, running)
         } catch (e: Exception) {
             // The asyncer refused the task: nothing runs, so tell the LLM now
+            running.abandon()
+            running.scheduled.complete(false)
             runningBySlot.remove(slot, running)
             runningById.remove(running.callId, running)
             running.completion.completeExceptionally(e)
@@ -276,20 +327,27 @@ class AsyncTool @JvmOverloads constructor(
 
     private fun start(slot: String, running: Running) {
         running.outcome.thenAccept { result -> deliver(running, result) }
-        asyncer.async { running.runOnWorker { delegate.call(running.input, running.context) } }
+        // The timer starts before the task is submitted: an executor that runs the task on the
+        // caller's thread (CallerRunsPolicy under load) only returns from async() when the tool ends,
+        // so a timer set after it would never bound that run. If it fires before the task was
+        // accepted or started, the timeout waits for one of those, so a refused start reports no timeout.
+        if (timeout != null) {
+            // completeOnTimeout drops its timer task once the future completes, so a call that ends
+            // early does not stay referenced by the timer for the rest of the timeout
+            val timer = CompletableFuture<Unit>().completeOnTimeout(Unit, timeout.toMillis(), TimeUnit.MILLISECONDS)
+            timer.thenRun { if (running.timeoutFired()) stop(running, AsyncToolResult.Timeout(timeout)) }
+            running.outcome.whenComplete { _, _ -> timer.cancel(false) }
+            running.scheduled.thenAccept { accepted -> if (!accepted) timer.cancel(false) }
+        }
+        val onDueTimeout = { if (timeout != null) stop(running, AsyncToolResult.Timeout(timeout)) }
+        asyncer.async { running.runOnWorker(onDueTimeout) { delegate.call(running.input, running.context) } }
             .whenComplete { result, error ->
                 // The tool really ended: a call after this point starts a new run
                 runningBySlot.remove(slot, running)
                 if (running.claim(stop = false)) running.outcome.complete(if (error == null) toAsyncResult(result) else errorResult(error))
             }
-        // Only after the asyncer accepted the task, so a refused start never times out later
-        if (timeout != null) {
-            // completeOnTimeout drops its timer task once the future completes, so a call that ends
-            // early does not stay referenced by the timer for the rest of the timeout
-            val timer = CompletableFuture<Unit>().completeOnTimeout(Unit, timeout.toMillis(), TimeUnit.MILLISECONDS)
-            timer.thenRun { stop(running, AsyncToolResult.Timeout(timeout)) }
-            running.outcome.whenComplete { _, _ -> timer.cancel(false) }
-        }
+        if (running.markAccepted()) onDueTimeout()
+        running.scheduled.complete(true)
     }
 
     /** Ends the wait with [result] if the delegate has not ended, and interrupts the delegate. */
