@@ -255,6 +255,33 @@ class AsyncTool @JvmOverloads constructor(
     /** Last failed run per agent process scope, for [failureCooldown]. */
     private val lastFailureByScope = ConcurrentHashMap<String, RecentFailure>()
 
+    /**
+     * Starts the tool in the background, or joins a call of it that is still running.
+     *
+     * Calls are scoped to the agent process current on the calling thread.
+     * Calls outside any agent process share one scope.
+     *
+     * Rules, in order:
+     * - With [failureCooldown] set, a call within that time after a failed run
+     *   (an error or a timeout, not a cancel) in the same scope is refused.
+     * - With [onePendingPerTool] (the default), a call joins any pending call of
+     *   this tool in the same scope. Otherwise it joins only a call with the same
+     *   input, compared after canonicalization.
+     * - A joined call gets the same call id and starts no new run. If the asyncer
+     *   refuses the start it joined, it gets an error instead.
+     * - While a cancelled or timed-out run has not ended yet, a repeat is refused.
+     *
+     * The input, tool context, agent process and model selection context are kept
+     * for the background run and the listener. If the asyncer runs the task on the
+     * calling thread, this call blocks until the tool ends; the timeout still applies.
+     *
+     * @param input arguments from the LLM, normally JSON; other text is accepted as is
+     * @param context context supplied by the tool loop
+     * @return a pending reply with the call id, or an error if the call is refused
+     *   or the asyncer cannot start it
+     * @see running
+     * @see cancel
+     */
     override fun call(input: String, context: ToolCallContext): Tool.Result {
         val agentProcess = AgentProcess.get()
         val scope = scopeOf(agentProcess)
