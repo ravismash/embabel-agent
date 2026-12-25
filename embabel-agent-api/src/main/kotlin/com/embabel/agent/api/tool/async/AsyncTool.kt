@@ -53,19 +53,17 @@ import javax.annotation.concurrent.ThreadSafe
  * 5. The application continues the conversation in a separate LLM call with the respond API,
  *    passing [AsyncToolCompletion.toUserMessage]; the call id links that message to step 2.
  *
- * Repeated calls do not run a side-effecting tool twice. These guards are kept per agent process
- * (the process current when the tool is called), so one instance can be shared by many users or
- * conversations: a call never joins, and a failure never blocks, a call from another process.
- * Calls made outside any agent process share one scope.
- * - With [onePendingPerTool] (the default), any call in the same process while a call of this tool
- *   is pending there joins it, even with reworded arguments, and gets the same call id. Real models
- *   asked "is it ready?" tend to call again with different wording.
- * - Otherwise only a call in the same process with the same input (compared as JSON, so key order
- *   and spacing don't matter) joins the running call.
- * - After a timeout or cancel the delegate is interrupted. Stopping is cooperative: until the
- *   delegate really ends, a repeat is refused with an error instead of starting a second run.
- * - With [failureCooldown], a call within that time after a failed run in the same process is
- *   refused with an error telling the model not to retry, so a model does not loop on a failing tool.
+ * Repeated calls: if the LLM calls the tool again while an earlier call is still running, the tool
+ * does not start a second run. It returns the same call id as the first call.
+ * - By default ([onePendingPerTool]), all calls from one agent process share one slot. You can choose
+ *   to give each different input its own slot instead; inputs are compared as JSON, so key order and
+ *   spacing don't matter.
+ * - Calls from different agent processes never share a slot. Calls made outside any agent process
+ *   share one slot.
+ * - If the earlier call was cancelled or timed out but has not stopped yet, the new call gets an error.
+ *   A timeout or cancel interrupts the tool; the tool must react to interrupts to really stop.
+ * - With [failureCooldown], if the tool failed a moment ago in the same agent process, a new call gets
+ *   an error telling the LLM not to retry, so it does not loop on a failing tool.
  *
  * Threads: pass the platform's [Asyncer] bean, so the background run follows the configured
  * threading model (see "Threading Model" in the reference guide); this class creates no executor.
